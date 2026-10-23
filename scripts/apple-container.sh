@@ -17,10 +17,10 @@ ENV_FILE=${ROOT_DIR}/.env.local
 READY_URL=http://127.0.0.1:2455/health/ready
 READY_ATTEMPTS=90
 STOP_TIMEOUT_SECONDS=40
-# Runs inside the guest as: sh -c "${VOLUME_CHECK_PROGRAM}" sh <mount point>.
+# Runs inside the guest as: sh -c "${VOLUME_CHECK_PROGRAM}" sh <mount point> <e2fsck mode>.
 # The guest reports e2fsck's status offset by 100 so the host cannot confuse a
 # CLI or VM failure (often exit 1) with e2fsck's "errors corrected" (also 1).
-VOLUME_CHECK_PROGRAM='dev=$(findmnt -n -o SOURCE "$1") || exit 64; umount "$1" || exit 65; e2fsck -p -f "$dev"; exit $((100 + $?))'
+VOLUME_CHECK_PROGRAM='dev=$(findmnt -n -o SOURCE "$1") || exit 64; umount "$1" || exit 65; e2fsck "$2" -f "$dev"; exit $((100 + $?))'
 
 say() {
   printf '[apple-container] %s\n' "$*"
@@ -209,7 +209,7 @@ initialize_volume() {
 
 print_volume_repair_guidance() {
   cat >&2 <<EOF
-[apple-container] ${VOLUME_NAME} has filesystem errors that e2fsck could not repair automatically.
+[apple-container] ${VOLUME_NAME} was not repaired automatically because its image could not be backed up first.
 [apple-container] Back up the volume image reported by '${CONTAINER_CLI} volume inspect ${VOLUME_NAME}' first,
 [apple-container] then repair it while ${CONTAINER_NAME} is stopped:
 [apple-container]   ${CONTAINER_CLI} run --rm --user 0 --cap-add CAP_SYS_ADMIN --entrypoint sh --volume ${VOLUME_NAME}:/mnt ${IMAGE_NAME} \\
@@ -218,11 +218,9 @@ print_volume_repair_guidance() {
 EOF
 }
 
-# Exit status: 0 when the volume is clean or was repaired, 4 when e2fsck left
-# errors uncorrected, 1 when the check could not run or produce an e2fsck result.
-check_volume() {
-  say "checking ${VOLUME_NAME} filesystem"
-  volume_check_exit=0
+# Exit status: the guest's 100 + e2fsck status for the given e2fsck mode
+# (-p preen, -y repair, -n read-only), or the CLI's own failure status.
+run_volume_fsck() {
   "${CONTAINER_CLI}" run \
     --rm \
     --user 0 \
@@ -233,7 +231,93 @@ check_volume() {
     -c "${VOLUME_CHECK_PROGRAM}" \
     sh \
     "${CONTAINER_DATA_DIR}" \
-    || volume_check_exit=$?
+    "$1"
+}
+
+# Prints the backup path. cp -c silently falls back to a full copy when it
+# cannot clone, which would write the sparse image's whole apparent size
+# (512 GB by default), so the image and $HOME must share one APFS device first.
+backup_volume_image() {
+  volume_inspection=$("${CONTAINER_CLI}" volume inspect "${VOLUME_NAME}") || {
+    warn "could not inspect ${VOLUME_NAME} to locate its image."
+    return 1
+  }
+  volume_image=$(printf '%s\n' "${volume_inspection}" \
+    | sed -n 's/.*"source"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | sed 's#\\/#/#g')
+  if [ -z "${volume_image}" ] || [ ! -f "${volume_image}" ]; then
+    warn "could not locate the ${VOLUME_NAME} image file from '${CONTAINER_CLI} volume inspect ${VOLUME_NAME}'."
+    return 1
+  fi
+
+  volume_device=$(stat -f %Sd "${volume_image}") || volume_device=
+  backup_device=$(stat -f %Sd "${HOME}") || backup_device=
+  if [ -z "${volume_device}" ] || [ "${volume_device}" != "${backup_device}" ]; then
+    warn "${volume_image} is not on the same filesystem as ${HOME}, so it cannot be cloned there."
+    return 1
+  fi
+  if ! diskutil info "${volume_device}" | grep -Eq '^[[:space:]]*Type \(Bundle\):[[:space:]]*apfs[[:space:]]*$'; then
+    warn "${volume_image} is not on an APFS filesystem, so it cannot be cloned."
+    return 1
+  fi
+
+  volume_backup="${HOME}/${VOLUME_NAME}-volume.img.bak-$(date +%Y%m%d-%H%M%S)"
+  if [ -e "${volume_backup}" ]; then
+    warn "${volume_backup} already exists and was left untouched."
+    return 1
+  fi
+  cp -c "${volume_image}" "${volume_backup}" || {
+    warn "could not clone ${volume_image} to ${volume_backup}."
+    return 1
+  }
+  printf '%s\n' "${volume_backup}"
+}
+
+warn_volume_not_repaired() {
+  warn "$1; the pre-repair image is preserved at ${volume_backup}. See docs/deployment/apple-containers.md, \"The data volume fails its filesystem check\"."
+}
+
+# Runs only after preen left errors uncorrected, so every failure here leaves a
+# volume known to be inconsistent and the caller must not start codex-lb on it.
+repair_volume() {
+  say "${VOLUME_NAME} has errors that e2fsck -p does not repair unattended; backing up its image before a full repair"
+  volume_backup=$(backup_volume_image) || {
+    print_volume_repair_guidance
+    return 1
+  }
+  say "backed up ${VOLUME_NAME} to ${volume_backup}"
+
+  say "repairing ${VOLUME_NAME} with e2fsck -y"
+  volume_repair_exit=0
+  run_volume_fsck -y || volume_repair_exit=$?
+  case ${volume_repair_exit} in
+    100|101|102|103)
+      ;;
+    *)
+      warn_volume_not_repaired "e2fsck -y did not repair ${VOLUME_NAME} (repair exited ${volume_repair_exit})"
+      return 1
+      ;;
+  esac
+
+  say "verifying the repaired ${VOLUME_NAME} filesystem"
+  volume_verify_exit=0
+  run_volume_fsck -n || volume_verify_exit=$?
+  if [ "${volume_verify_exit}" -ne 100 ]; then
+    warn_volume_not_repaired "${VOLUME_NAME} did not verify clean after e2fsck -y (verification exited ${volume_verify_exit})"
+    return 1
+  fi
+
+  say "${VOLUME_NAME} filesystem errors were repaired; the pre-repair image is preserved at ${volume_backup}"
+  say "e2fsck may have moved orphaned files into lost+found; delete the backup once the dashboard looks right"
+}
+
+# Exit status: 0 when the volume is clean or was repaired, 4 when it is known
+# to hold errors that were not repaired, 1 when the check could not run or
+# produce an e2fsck result.
+check_volume() {
+  say "checking ${VOLUME_NAME} filesystem"
+  volume_check_exit=0
+  run_volume_fsck -p || volume_check_exit=$?
 
   case ${volume_check_exit} in
     100)
@@ -243,8 +327,7 @@ check_volume() {
       say "${VOLUME_NAME} filesystem errors were repaired"
       ;;
     104|105|106|107)
-      print_volume_repair_guidance
-      return 4
+      repair_volume || return 4
       ;;
     227)
       warn "e2fsck is missing from ${IMAGE_NAME}; run 'scripts/apple-container.sh up' to rebuild the image."

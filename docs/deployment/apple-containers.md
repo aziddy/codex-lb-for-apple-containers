@@ -43,7 +43,9 @@ The first run can take a few minutes. It:
 3. Builds the repository `Dockerfile` for `linux/arm64` as
    `codex-lb:apple-local`.
 4. Checks the persistent `codex-lb-data` volume's filesystem with `e2fsck` from
-   a short-lived privileged container and repairs recoverable errors.
+   a short-lived privileged container and repairs any errors, cloning the
+   volume image to your home directory first when the repair needs
+   `e2fsck -y`.
 5. Initializes the volume for the image's non-root user, then starts a labeled
    `codex-lb` container explicitly attached to the inspected network.
 6. Publishes the dashboard/proxy on `127.0.0.1:2455` and the OAuth callback on
@@ -143,10 +145,13 @@ shutting down the Mac:
 
 `container stop codex-lb` also works when you want to keep the container
 object. As a safety net, `up` and `restart` check the volume with `e2fsck` from
-a short-lived privileged container before starting codex-lb and repair
-recoverable errors automatically; the check adds a few seconds to each start.
-Starting the container any other way, such as `container start codex-lb` or a
-third-party UI's Start button, skips the check.
+a short-lived privileged container before starting codex-lb and repair errors
+automatically, backing up the volume image first whenever the repair goes
+beyond what `e2fsck -p` does unattended (see
+[The data volume fails its filesystem check](#the-data-volume-fails-its-filesystem-check)).
+The check adds a few seconds to each start. Starting the container any other
+way, such as `container start codex-lb` or a third-party UI's Start button,
+skips the check.
 
 To update the running checkout:
 
@@ -229,29 +234,42 @@ The script never recursively changes existing data and never resets the volume.
 
 ### The data volume fails its filesystem check
 
-`up` and `restart` refuse to start codex-lb when `e2fsck -p` finds errors it
-cannot repair without operator input. An existing managed container is left
-stopped, nothing is deleted, and the volume is untouched. Back up the volume
-image first; `cp -c` makes an instant APFS clone of the file reported by
-`container volume inspect codex-lb-data`:
+An unclean shutdown usually leaves damage that `e2fsck -p` repairs on its own.
+Some of it, such as an "Unattached inode" left by SQLite's write-ahead log,
+`e2fsck -p` refuses to fix unattended. When that happens, `up` and `restart`:
+
+1. Clone the volume image reported by `container volume inspect codex-lb-data`
+   to `~/codex-lb-data-volume.img.bak-<YYYYMMDD-HHMMSS>`. An APFS clone is
+   instant and takes almost no space until the live volume changes.
+2. Run `e2fsck -f -y` on the volume.
+3. Check the result again read-only with `e2fsck -f -n`, and start codex-lb
+   only if that check reports a clean filesystem.
+
+The output names the backup. `e2fsck -y` may move orphaned files into
+`lost+found` on the volume; after an unclean shutdown these are typically small
+SQLite write-ahead-log fragments that the database already contains. Check the
+dashboard and your accounts, then delete the backup yourself; the script never
+deletes backups.
+
+The script makes the backup only as an APFS clone, because `cp -c` silently
+falls back to a full copy of the 512 GB sparse image otherwise. When the image
+and your home directory are not on the same APFS volume, or the clone fails,
+it does not run `e2fsck -y`. When `e2fsck -y` fails or the read-only check
+still finds errors, it stops and keeps the backup. In both cases an existing
+managed container is left stopped and nothing is deleted. To repair by hand,
+back up the image, then run the repair while codex-lb is stopped and start it
+again. `cp -c` clones only onto the APFS volume that holds the image; any other
+destination receives a full copy, so it needs room for one:
 
 ```bash
 container volume inspect codex-lb-data
 cp -c "$HOME/Library/Application Support/com.apple.container/volumes/codex-lb-data/volume.img" \
-  ~/codex-lb-data-volume.img.bak
-```
-
-Then repair the filesystem while codex-lb is stopped and start it again:
-
-```bash
+  ~/codex-lb-data-volume.img.bak-manual
 container run --rm --user 0 --cap-add CAP_SYS_ADMIN --entrypoint sh \
   --volume codex-lb-data:/mnt codex-lb:apple-local \
   -c 'dev=$(findmnt -n -o SOURCE /mnt) && umount /mnt && e2fsck -f -y "$dev"'
 ./scripts/apple-container.sh up
 ```
-
-`e2fsck -y` may move orphaned files into `lost+found` on the volume; check the
-dashboard and your accounts after codex-lb is back before deleting the backup.
 
 If the message says that `e2fsck` is missing from the image, run `up` to
 rebuild it; `restart` against an image built before the check existed fails
@@ -259,8 +277,8 @@ closed by design. If the message says the check could not run and the output
 shows `mount failed with errno 117` (`Structure needs cleaning`), the runtime
 itself cannot mount the volume, so no container can reach the filesystem.
 Repair the image file from the host instead. macOS ships no `e2fsck`, so
-install `e2fsprogs` with Homebrew and run it against the backed-up image while
-codex-lb is stopped:
+install `e2fsprogs` with Homebrew, back up the image as above, and run it
+against the volume image while codex-lb is stopped:
 
 ```bash
 brew install e2fsprogs

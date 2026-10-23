@@ -566,11 +566,39 @@ swallowed exit codes would report "clean" forever. The host trusts only 100
 through 107 and 227 (e2fsck absent) and treats everything else, including 0,
 as "could not verify".
 
-Failure handling is split by outcome. Errors that preen refuses to correct
-fail closed: `up` and `restart` neither initialize, delete, create, nor start
-codex-lb and leave an existing container stopped, because writing to a
-filesystem with stale bitmaps can allocate the same blocks twice and the manual
-repair needs exclusive access. A check that could not run says nothing about
+Preen alone turned out not to cover the recurring damage. On 2026-09-22 and
+2026-10-22 the same shutdown signature also left an unattached inode holding an
+orphaned SQLite write-ahead-log file (4-8 KB, magic `0x377f0682`). Preen
+cleared the dangling `store.db-shm` entry, then stopped on "Unattached inode",
+which e2fsck never fixes unattended. Both times the manual `e2fsck -f -y`
+recipe recovered the volume completely. On 2026-10-22 the one orphaned frame
+(page 56) matched the same database page byte for byte, so it had already been
+checkpointed, and `PRAGMA integrity_check` on the repaired `store.db` returned
+`ok`. The lifecycle command therefore runs that recipe itself, behind a backup
+that makes it reversible: when preen reports uncorrected errors it clones the
+volume image (located with `container volume inspect`) to
+`~/codex-lb-data-volume.img.bak-<timestamp>`, runs `e2fsck -f -y`, and starts
+codex-lb only when a read-only `e2fsck -f -n` pass then reports clean. All
+three passes share one guest program that takes the e2fsck mode as an
+argument, so they share the offset-status contract. The clone is taken after
+preen, not before every check, so clean starts leave nothing behind.
+
+The backup must be a clone. `cp -c` falls back to `copyfile(2)` when it cannot
+clone, and for the 512 GB sparse image that fallback can fill the disk. The
+script therefore requires `stat -f %Sd` to name one device for the image and
+`$HOME` and `diskutil info` to call it `apfs` before copying, and it refuses to
+overwrite an existing backup. A clone costs almost nothing at first and grows
+toward the volume's allocated size (about 1 GB in 2026-10) as the live volume
+diverges. Backups are never pruned automatically; deleting one is the
+operator's call after checking the dashboard.
+
+Failure handling is split by outcome. Once preen has reported uncorrected
+errors, only a clean verification makes the volume trustworthy again. A failed
+backup (no `-y` pass runs), a failed or partial `-y` pass, or a failed
+verification all fail closed: `up` and `restart` neither initialize, delete,
+create, nor start codex-lb and leave an existing container stopped, because
+writing to a filesystem with stale bitmaps can allocate the same blocks twice
+and the manual repair needs exclusive access. A check that could not run says nothing about
 the volume, so `up` restarts a container it had stopped, the same rollback the
 ownership initializer uses, while `restart` fails with the status and the
 rebuild hint; that hint also covers an image built before the check existed.
@@ -625,10 +653,15 @@ and `logs` are read-only inspection paths.
   undeleted and attempts to restart it when it was previously running. Inspect
   the named volume and Apple system logs, then rerun `up`; no recursive
   ownership rewrite or volume reset is performed automatically.
-- A volume filesystem check that finds uncorrectable errors leaves an existing
-  managed object stopped and undeleted, leaves the volume untouched, and prints
-  the manual `e2fsck -f -y` recipe; back up the volume image, repair it, then
-  rerun `up`. A check that could not run (for example `e2fsck` missing from an
+- A volume filesystem check whose preen pass leaves errors uncorrected clones
+  the volume image to `~/codex-lb-data-volume.img.bak-<timestamp>`, runs
+  `e2fsck -f -y`, and continues only after a clean read-only verification; the
+  output names the backup and the `lost+found` follow-up. When the clone cannot
+  be made (image not found, not on the same APFS volume as `$HOME`, clone
+  failure, or an existing backup path), no `-y` pass runs and the manual recipe
+  is printed. When the `-y` pass or the verification fails, the backup is kept
+  and named. Either way, an existing managed object is left stopped and
+  undeleted; repair by hand, then rerun `up`. A check that could not run (for example `e2fsck` missing from an
   image built before the check existed) restarts a container `up` had stopped
   and fails; rerun `up` to rebuild. When the damage is severe enough that the
   runtime cannot mount the volume at all (`mount failed with errno 117`), the
@@ -656,6 +689,9 @@ left the container stopped, and the recipe followed by `restart` recovered it;
 a root inode rewritten as a regular file made the runtime's own mount fail
 with `errno 117`, which surfaced as "could not verify" with the container left
 stopped. On the real 512 GB sparse volume the check added roughly two seconds
-to `restart`. Platform-independent unit tests separately ratchet gateway
+to `restart`. The backup-then-repair path was verified on a disposable volume
+with an unattached inode created by `debugfs unlink`, the shape of the
+2026-09-22 and 2026-10-22 damage; see the `repair-apple-volume-after-backup`
+change notes. Platform-independent unit tests separately ratchet gateway
 parsing, command ordering, check-result classification, and destructive-action
 guards; they do not claim to emulate Apple's virtualization stack.
