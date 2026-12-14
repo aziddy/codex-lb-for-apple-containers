@@ -167,6 +167,18 @@ printf '%s\n' 20261022-194900
 """,
     )
     _write_executable(
+        fake_bin / "sysctl",
+        """#!/bin/sh
+[ "${FAKE_SYSCTL_FAILURE:-0}" != 1 ] || exit 1
+[ "${1:-}" = -n ] || exit 2
+case ${2:-} in
+  hw.ncpu) printf '%s\n' "${FAKE_HW_NCPU-8}" ;;
+  hw.memsize) printf '%s\n' "${FAKE_HW_MEMSIZE-17179869184}" ;;
+  *) exit 2 ;;
+esac
+""",
+    )
+    _write_executable(
         fake_bin / "container",
         """#!/bin/sh
 set -eu
@@ -581,10 +593,57 @@ def test_build_failure_leaves_existing_managed_container_running(
     assert (fake_runtime.state_dir / "container-running").exists()
     commands = fake_runtime.commands()
     assert (
-        "container build --platform linux/arm64 --tag codex-lb:apple-local " + str(fake_runtime.project_root)
+        "container build --cpus 4 --memory 4G --platform linux/arm64 --tag codex-lb:apple-local "
+        + str(fake_runtime.project_root)
         in commands
     )
     assert not any(command.startswith(("container stop", "container delete", "container run")) for command in commands)
+
+
+_GIB = 1024**3
+
+
+@pytest.mark.parametrize(
+    ("environment", "cpus", "memory_gib"),
+    [
+        pytest.param({"FAKE_HW_NCPU": "18", "FAKE_HW_MEMSIZE": str(48 * _GIB)}, 9, 12, id="typical-host"),
+        pytest.param({"FAKE_HW_NCPU": "2", "FAKE_HW_MEMSIZE": str(4 * _GIB)}, 2, 2, id="small-host-floor"),
+        pytest.param({"FAKE_HW_NCPU": "32", "FAKE_HW_MEMSIZE": str(256 * _GIB)}, 16, 16, id="large-host-memory-cap"),
+        pytest.param({"FAKE_SYSCTL_FAILURE": "1"}, 2, 2, id="sysctl-fails"),
+        pytest.param({"FAKE_HW_NCPU": "18", "FAKE_HW_MEMSIZE": "unknown"}, 9, 2, id="memory-unreadable"),
+        pytest.param({"FAKE_HW_NCPU": "", "FAKE_HW_MEMSIZE": str(48 * _GIB)}, 2, 12, id="cpus-unreadable"),
+    ],
+)
+def test_up_sizes_the_image_builder_from_the_host(
+    fake_runtime: FakeAppleContainerRuntime,
+    environment: dict[str, str],
+    cpus: int,
+    memory_gib: int,
+) -> None:
+    result = fake_runtime.run("up", **environment)
+
+    assert result.returncode == 0, result.stderr
+    assert f"with a {cpus}-CPU, {memory_gib} GiB builder" in result.stdout
+    commands = fake_runtime.commands()
+    assert commands[_index(commands, "container build ")] == (
+        f"container build --cpus {cpus} --memory {memory_gib}G --platform linux/arm64 "
+        f"--tag codex-lb:apple-local {fake_runtime.project_root}"
+    )
+    assert "ready: http://localhost:2455" in result.stdout
+
+
+def test_up_and_build_request_the_same_builder_size(fake_runtime: FakeAppleContainerRuntime) -> None:
+    host = {"FAKE_HW_NCPU": "18", "FAKE_HW_MEMSIZE": str(48 * _GIB)}
+
+    up_result = fake_runtime.run("up", **host)
+    build_result = fake_runtime.run("build", **host)
+
+    assert up_result.returncode == 0, up_result.stderr
+    assert build_result.returncode == 0, build_result.stderr
+    builds = [command for command in fake_runtime.commands() if command.startswith("container build ")]
+    assert len(builds) == 2
+    assert builds[0] == builds[1]
+    assert builds[0].startswith("container build --cpus 9 --memory 12G ")
 
 
 @pytest.mark.parametrize(

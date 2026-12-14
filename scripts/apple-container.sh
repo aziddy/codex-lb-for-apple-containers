@@ -17,6 +17,10 @@ ENV_FILE=${ROOT_DIR}/.env.local
 READY_URL=http://127.0.0.1:2455/health/ready
 READY_ATTEMPTS=90
 STOP_TIMEOUT_SECONDS=40
+# Apple's default BuildKit builder size; also the floor for the host-derived size.
+BUILDER_MIN_CPUS=2
+BUILDER_MIN_MEMORY_GIB=2
+BUILDER_MAX_MEMORY_GIB=16
 # Runs inside the guest as: sh -c "${VOLUME_CHECK_PROGRAM}" sh <mount point> <e2fsck mode>.
 # The guest reports e2fsck's status offset by 100 so the host cannot confuse a
 # CLI or VM failure (often exit 1) with e2fsck's "errors corrected" (also 1).
@@ -180,9 +184,34 @@ require_managed_container() {
     || fail "the '${CONTAINER_NAME}' container is not managed by this script and was left untouched."
 }
 
+# Sets builder_cpus and builder_memory_gib from the host. `container build`
+# replaces a running builder whose size differs from its --cpus/--memory, which
+# default to 2 CPUs and 2 GB, so the same explicit size on every build keeps
+# the builder and its cache while giving compile-heavy layers more CPUs.
+size_builder() {
+  host_cpus=$(sysctl -n hw.ncpu 2>/dev/null) || host_cpus=
+  host_memory_bytes=$(sysctl -n hw.memsize 2>/dev/null) || host_memory_bytes=
+  case ${host_cpus} in
+    ''|*[!0-9]*) host_cpus=0 ;;
+  esac
+  case ${host_memory_bytes} in
+    ''|*[!0-9]*) host_memory_bytes=0 ;;
+  esac
+
+  builder_cpus=$((host_cpus / 2))
+  [ "${builder_cpus}" -ge "${BUILDER_MIN_CPUS}" ] || builder_cpus=${BUILDER_MIN_CPUS}
+
+  builder_memory_gib=$((host_memory_bytes / 1073741824 / 4))
+  [ "${builder_memory_gib}" -le "${BUILDER_MAX_MEMORY_GIB}" ] || builder_memory_gib=${BUILDER_MAX_MEMORY_GIB}
+  [ "${builder_memory_gib}" -ge "${BUILDER_MIN_MEMORY_GIB}" ] || builder_memory_gib=${BUILDER_MIN_MEMORY_GIB}
+}
+
 build_image() {
-  say "building ${IMAGE_NAME} from ${ROOT_DIR}"
+  size_builder
+  say "building ${IMAGE_NAME} from ${ROOT_DIR} with a ${builder_cpus}-CPU, ${builder_memory_gib} GiB builder"
   "${CONTAINER_CLI}" build \
+    --cpus "${builder_cpus}" \
+    --memory "${builder_memory_gib}G" \
     --platform linux/arm64 \
     --tag "${IMAGE_NAME}" \
     "${ROOT_DIR}"

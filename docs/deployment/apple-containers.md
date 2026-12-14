@@ -163,7 +163,8 @@ git pull
 `up` finishes the new image build before stopping an existing managed
 container. If the build fails, the previous instance keeps running. After a
 successful build, the replacement reuses `codex-lb-data` and runs the normal
-database compatibility checks. The first `up` after upgrading to a checkout
+database compatibility checks. Upgrades that change a base image rebuild every
+layer; see [Image builds are slow](#image-builds-are-slow). The first `up` after upgrading to a checkout
 that includes the filesystem check rebuilds the image; until then `restart`
 stops with an `e2fsck is missing` message.
 
@@ -197,6 +198,38 @@ container system logs
 Correct the Apple network or service error and rerun
 `./scripts/apple-container.sh up`. The launcher deliberately does not guess a
 gateway or fall back to a broad subnet.
+
+### Image builds are slow
+
+`up` and `build` build the image with `container build`, which runs in Apple's
+BuildKit builder, a separate VM. `container build` sizes that VM on every build
+from its `--cpus` and `--memory` options, which default to 2 CPUs and 2 GB of
+memory. If the running builder has a different size, it is deleted together
+with its build cache and recreated. The image compiles the Rust native egress
+worker in release mode and builds from source any Python package without a
+wheel for the image's Python version. So a build that cannot reuse cached
+layers, such as the first build or an upgrade that changes a base image, is
+slow on 2 CPUs.
+
+The launcher therefore sizes the builder from the Mac on every build: half its
+CPU cores and a quarter of its memory, capped at 16 GB and never less than
+Apple's 2 CPUs and 2 GB. On an 18-core Mac with 48 GB of memory that is 9 CPUs
+and 12 GB. Because every build asks for the same size, the builder and its cache
+carry over between builds. Running `container build` yourself without these
+options brings back a 2-CPU builder, and the next `up` recreates it once at the
+launcher's size. `up` prints the size it requested. Check the running builder
+with:
+
+```bash
+container builder status
+```
+
+Resizing the builder with `container builder start --cpus <n> --memory <size>`
+does not last, because the next build replaces it at the launcher's size.
+
+A dependency download that times out also fails the build. As with any build
+failure, the previous instance and `codex-lb-data` stay as they were; rerun
+`up` to retry.
 
 ### A container named `codex-lb` already exists
 

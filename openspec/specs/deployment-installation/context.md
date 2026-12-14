@@ -646,6 +646,23 @@ and `logs` are read-only inspection paths.
   Inspect the command output and Apple system logs, correct the runtime network,
   then rerun `up`; any existing managed container and named volume remain
   intact.
+- An image build failure, including a dependency download timeout, stops `up`
+  before any container or volume is touched; rerun `up` to retry.
+- Image build speed depends on Apple's BuildKit builder VM, which `container
+  build` sizes on every build from its `--cpus`/`--memory` options (default 2
+  CPUs and 2 GB). It deletes a builder of any other size, cache included, and
+  recreates it. On `container` 1.3.0 a builder started with 12 CPUs came back at
+  2 CPUs as soon as `container build` ran without size options, so resizing the
+  builder by hand cannot work. The launcher passes a host-derived size on every
+  build instead (`size-apple-image-builder`). On 2026-12-14 an uncached build
+  after the Python 3.15 and Rust 1.100 base-image bump ran for over 17 minutes
+  on 2 CPUs without finishing. An earlier attempt failed when uv stalled for 196
+  seconds and then hit its 30-second read timeout, while apt in the same step
+  fetched at 58 MB/s. The same uncached build took about one minute on a 12-CPU,
+  16 GB builder: the uv step 14 seconds, the Rust egress worker 23 seconds. Half
+  the cores and a quarter of the memory, capped at 16 GB, leave most of the Mac
+  free while the build runs. The 2 CPU / 2 GB floor is Apple's own default,
+  which small Macs already used.
 - A `codex-lb` name collision without the management label fails closed. The
   operator decides whether to rename or explicitly remove that unrelated
   object.
