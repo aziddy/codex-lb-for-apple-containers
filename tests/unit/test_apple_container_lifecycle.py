@@ -458,6 +458,7 @@ def test_fresh_up_starts_system_builds_and_runs_secure_defaults(
     run_command = commands[run_index]
     assert "--label io.codex-lb.managed-by=apple-container-script" in run_command
     assert "--network default" in run_command
+    assert "--memory 1280M" in run_command
     assert "--publish 127.0.0.1:2455:2455" in run_command
     assert "--publish 127.0.0.1:1455:1455" in run_command
     assert "--volume codex-lb-data:/var/lib/codex-lb" in run_command

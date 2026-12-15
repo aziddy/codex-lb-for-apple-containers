@@ -663,6 +663,14 @@ and `logs` are read-only inspection paths.
   the cores and a quarter of the memory, capped at 16 GB, leave most of the Mac
   free while the build runs. The 2 CPU / 2 GB floor is Apple's own default,
   which small Macs already used.
+- A request too large for the container's memory limit gets the main process
+  OOM-killed, and the container stops without an application error. On 2026-12-14
+  a container on Apple's 1 GiB default, at 829 MiB shortly after startup, was
+  killed within a second of preparing a 60.7 MB `response.create`. The launcher
+  now passes 1280 MiB (`set-apple-container-memory`), the size the operator
+  chose. It adds 256 MiB of headroom and is not proven to survive a request that
+  size; Responses ingress accepts up to 128 MiB. Raise `CONTAINER_MEMORY` in the
+  script if the kill recurs.
 - A `codex-lb` name collision without the management label fails closed. The
   operator decides whether to rename or explicitly remove that unrelated
   object.

@@ -17,6 +17,8 @@ ENV_FILE=${ROOT_DIR}/.env.local
 READY_URL=http://127.0.0.1:2455/health/ready
 READY_ATTEMPTS=90
 STOP_TIMEOUT_SECONDS=40
+# Apple's 1 GiB container default was OOM-killed by one 60 MB Responses request.
+CONTAINER_MEMORY=1280M
 # Apple's default BuildKit builder size; also the floor for the host-derived size.
 BUILDER_MIN_CPUS=2
 BUILDER_MIN_MEMORY_GIB=2
@@ -403,6 +405,7 @@ run_container() {
     --name "${CONTAINER_NAME}" \
     --label "${MANAGED_LABEL_KEY}=${MANAGED_LABEL_VALUE}" \
     --network "${CONTAINER_NETWORK}" \
+    --memory "${CONTAINER_MEMORY}" \
     --publish 127.0.0.1:2455:2455 \
     --publish 127.0.0.1:1455:1455 \
     --volume "${VOLUME_NAME}:${CONTAINER_DATA_DIR}"

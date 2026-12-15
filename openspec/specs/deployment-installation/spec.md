@@ -1220,6 +1220,22 @@ Every image build the Apple Containers lifecycle command runs, from up or build,
 - **WHEN** the operator runs up and later runs up or build again
 - **THEN** every `container build` receives the same `--cpus` and `--memory` values
 
+### Requirement: Apple Containers sets an explicit memory limit for codex-lb
+
+The Apple Containers up operation MUST create the managed `codex-lb` container with an explicit `--memory 1280M` instead of relying on the Apple runtime's default, and MUST NOT add a setting for it. The operator guide MUST state the limit, that restart keeps the limit the container was created with, and how to recognize an out-of-memory kill.
+
+#### Scenario: Up creates the container with the explicit limit
+
+- **WHEN** the operator runs the Apple Containers up command
+- **THEN** the managed container is created with `--memory 1280M`
+
+#### Scenario: Restart keeps the created limit
+
+- **GIVEN** a managed container created with an earlier memory limit
+- **WHEN** the operator runs the Apple Containers restart command
+- **THEN** the existing container is started without being recreated
+- **AND** its memory limit does not change until the next up
+
 ### Requirement: Apple Containers operator guidance is discoverable and spec-linked
 
 The published documentation MUST include an Apple Containers guide covering supported host/runtime versions, the one-command start path, lifecycle operations, localhost ports, `.env.local` behavior, runtime gateway discovery and its exact `/32` security boundary, API-key authentication interaction, persistent-volume behavior, upgrade/rebuild behavior, and startup troubleshooting including protected-route `401` responses and WebSocket-to-HTTPS fallback. Quick-start and deployment navigation MUST link to that guide, and the guide MUST link back to the `deployment-installation` OpenSpec capability.

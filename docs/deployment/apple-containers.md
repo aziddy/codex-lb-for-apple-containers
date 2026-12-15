@@ -323,6 +323,22 @@ brew install e2fsprogs
 `CAP_SYS_ADMIN` is used only by the short-lived check container, never by
 codex-lb itself.
 
+### The container stops during a large request
+
+`up` creates the container with a 1280 MB memory limit. Codex can resend a whole
+conversation, inline screenshots included, in one request, and a large enough
+one exceeds the limit. The guest kernel then kills codex-lb, and the application
+log ends without an error. Check the boot log for the kill:
+
+```bash
+container logs --boot codex-lb | grep -i 'out of memory'
+```
+
+Start it again with `./scripts/apple-container.sh restart`, and compact the
+conversation or start a new one before continuing. If it keeps happening, raise
+`CONTAINER_MEMORY` in `scripts/apple-container.sh` and run `up`. `restart` keeps
+the limit the container was created with.
+
 ### The container starts but never becomes ready
 
 The script prints recent logs and leaves the container plus data volume in
